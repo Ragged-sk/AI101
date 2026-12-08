@@ -57,18 +57,32 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           script: |
-            // Get available models from catalog
+            // Get available models from catalog. Read the body as text first so a
+            // non-JSON reply (e.g. a plain "OK") produces a readable error instead of a crash.
             const catalogResponse = await fetch('https://models.github.ai/catalog/models', {
               headers: {
-                'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`
+                'Accept': 'application/vnd.github+json',
+                'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
+                'X-GitHub-Api-Version': '2022-11-28'
               }
             });
+            const catalogText = await catalogResponse.text();
 
-            if (!catalogResponse.ok) {
-              throw new Error(`Failed to fetch model catalog: ${catalogResponse.status}`);
+            let catalog;
+            try {
+              catalog = JSON.parse(catalogText);
+            } catch {
+              catalog = null;
             }
 
-            const catalog = await catalogResponse.json();
+            if (!catalogResponse.ok || !Array.isArray(catalog)) {
+              throw new Error(
+                `Unexpected model catalog response: status ${catalogResponse.status}, ` +
+                `content-type "${catalogResponse.headers.get('content-type')}", ` +
+                `body "${catalogText.slice(0, 200)}"`
+              );
+            }
+
             const availableModels = catalog.map(model => model.id);
 
             // Get ALL existing labels (the API returns only 30 per page by default).
@@ -160,23 +174,41 @@ jobs:
               });
             }
 
-            // Get available models from catalog
-            const catalogResponse = await fetch('https://models.github.ai/catalog/models', {
-              headers: {
-                'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`
+            // Get available models from catalog. The catalog is only used to validate model
+            // labels, so a bad response must not kill the run: log what came back and fall
+            // back to treating "publisher/model" labels as model names.
+            let availableModels = null;
+            try {
+              const catalogResponse = await fetch('https://models.github.ai/catalog/models', {
+                headers: {
+                  'Accept': 'application/vnd.github+json',
+                  'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
+                  'X-GitHub-Api-Version': '2022-11-28'
+                }
+              });
+              const catalogText = await catalogResponse.text();
+              let catalog = null;
+              try { catalog = JSON.parse(catalogText); } catch { /* handled below */ }
+
+              if (catalogResponse.ok && Array.isArray(catalog)) {
+                availableModels = catalog.map(model => model.id);
+              } else {
+                console.warn(
+                  `Unexpected model catalog response: status ${catalogResponse.status}, ` +
+                  `content-type "${catalogResponse.headers.get('content-type')}", ` +
+                  `body "${catalogText.slice(0, 200)}"`
+                );
               }
-            });
-
-            if (!catalogResponse.ok) {
-              throw new Error(`Failed to fetch model catalog: ${catalogResponse.status}`);
+            } catch (error) {
+              console.warn(`Could not fetch model catalog: ${error.message}`);
             }
-
-            const catalog = await catalogResponse.json();
-            const availableModels = catalog.map(model => model.id);
 
             // Determine which model to use based on labels
             const defaultModel = 'openai/gpt-4.1-nano';
-            const modelLabel = issue.labels.find(label => availableModels.includes(label.name));
+            const isModelLabel = availableModels
+              ? (name) => availableModels.includes(name)
+              : (name) => /^[\w.-]+\/[\w.-]+$/.test(name); // catalog unavailable: accept "publisher/model"
+            const modelLabel = issue.labels.find(label => isModelLabel(label.name));
             const requestedModel = modelLabel ? modelLabel.name : defaultModel;
 
             // Add default model label if no model label is present
@@ -196,7 +228,9 @@ jobs:
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`
+                  'Accept': 'application/vnd.github+json',
+                  'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
+                  'X-GitHub-Api-Version': '2022-11-28'
                 },
                 body: JSON.stringify({
                   messages,
@@ -211,7 +245,14 @@ jobs:
                 throw new Error(`API request failed with status ${response.status}`);
               }
 
-              const data = await response.json();
+              const responseText = await response.text();
+              let data;
+              try {
+                data = JSON.parse(responseText);
+              } catch {
+                console.error(`Non-JSON reply from model API: "${responseText.slice(0, 200)}"`);
+                throw new Error('The model API returned an unexpected (non-JSON) reply');
+              }
               const content = data.choices?.[0]?.message?.content;
               if (!content) {
                 throw new Error('The model returned an empty response');

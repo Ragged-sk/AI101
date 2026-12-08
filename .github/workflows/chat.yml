@@ -4,49 +4,59 @@ on:
   issues:
     types: [opened]
   issue_comment:
-    types: [created, edited]
+    # "edited" removed: editing any comment re-answered the whole thread.
+    types: [created]
 
 permissions:
+  contents: read
   models: read
   issues: write
 
+# One run per issue at a time, so rapid comments don't produce parallel,
+# duplicated or out-of-order replies.
+concurrency:
+  group: chat-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   ai:
+    # issue_comment also fires for pull request comments; ignore those.
+    if: ${{ !github.event.issue.pull_request }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
-      - name: Close Issue If Not Owner
-        uses: actions/github-script@v7
+      - name: Close issue if not owner
+        if: ${{ github.event_name == 'issues' && github.event.issue.user.login != github.repository_owner }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const owner = context.repo.owner;
-            const issueCreator = context.payload.issue.user.login;
-            if (issueCreator !== owner) {
-              github.issues.update({
-                ...context.repo,
-                issue_number: context.issue.number,
-                state: 'closed'
-              });
-              github.issues.createComment({
-                ...context.repo,
-                issue_number: context.issue.number,
-                body: `Sorry, only the owner @${owner} can create issues in this repository.`
-              });
-            }
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: `Sorry, only the owner @${owner} can create issues in this repository.\n\n<!-- chat-status -->`
+            });
+            await github.rest.issues.update({
+              ...context.repo,
+              issue_number: context.issue.number,
+              state: 'closed',
+              state_reason: 'not_planned'
+            });
+
+      # Every step below only runs for the repo owner, so other users cannot
+      # trigger model calls (or label updates) by commenting on owner issues.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        if: ${{ github.actor == github.repository_owner }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Create model labels
-        uses: actions/github-script@v7
+        if: ${{ github.actor == github.repository_owner && github.event_name == 'issue_comment' && contains(github.event.comment.body, 'update labels') }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           script: |
-            // Skip if not requested
-            if (context.eventName !== 'issue_comment' || !context.payload.comment.body.toLowerCase().includes('update labels')) {
-              console.log('Skipping non-label update comment');
-              return;
-            }
-
             // Get available models from catalog
             const catalogResponse = await fetch('https://models.github.ai/catalog/models', {
               headers: {
@@ -61,54 +71,73 @@ jobs:
             const catalog = await catalogResponse.json();
             const availableModels = catalog.map(model => model.id);
 
-            // Get existing labels
-            const { data: existingLabels } = await github.rest.issues.listLabelsForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo
+            // Get ALL existing labels (the API returns only 30 per page by default).
+            // Label names are case-insensitive on GitHub, so compare lowercased.
+            const existingLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
+              ...context.repo,
+              per_page: 100
             });
-
-            const existingLabelNames = existingLabels.map(label => label.name);
+            const existingLabelNames = new Set(existingLabels.map(label => label.name.toLowerCase()));
 
             // Create missing labels
             for (const model of availableModels) {
-              if (!existingLabelNames.includes(model)) {
+              if (!existingLabelNames.has(model.toLowerCase())) {
                 console.log(`Creating label for model: ${model}`);
-                await github.rest.issues.createLabel({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  name: model,
-                  color: '0366d6', // GitHub blue
-                  description: `Use the ${model} model for this conversation`
-                });
+                try {
+                  await github.rest.issues.createLabel({
+                    ...context.repo,
+                    name: model,
+                    color: '0366d6', // GitHub blue
+                    description: `Use the ${model} model for this conversation`
+                  });
+                } catch (error) {
+                  // 422 = label already exists (e.g. created concurrently); anything else is real.
+                  if (error.status !== 422) throw error;
+                  console.log(`Label already exists: ${model}`);
+                }
               }
             }
 
             // Comment to confirm labels were updated
             await github.rest.issues.createComment({
+              ...context.repo,
               issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `✅ Updated model labels. Available models: ${availableModels.join(', ')}`
+              body: `✅ Updated model labels. Available models: ${availableModels.join(', ')}\n\n<!-- chat-status -->`
             });
 
       - name: Process and respond
-        uses: actions/github-script@v7
+        if: ${{ github.actor == github.repository_owner && !(github.event_name == 'issue_comment' && contains(github.event.comment.body, 'update labels')) }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           script: |
-            // Skip if this is a GitHub Actions bot comment
-            if (context.eventName === 'issue_comment' && context.payload.comment.user.login === 'github-actions[bot]') {
-              console.log('Skipping GitHub Actions bot comment');
+            // Skip bot comments (our own replies must never trigger another reply)
+            if (context.eventName === 'issue_comment' && context.payload.comment.user.type === 'Bot') {
+              console.log('Skipping bot comment');
               return;
             }
 
             const fs = require('fs');
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number
+            const issue = context.payload.issue;
+            const MAX_COMMENTS = 40; // keep the prompt within the model's context window
+
+            // Fetch ALL comments (the API returns only 30 per page by default)
+            const allComments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: context.issue.number,
+              per_page: 100
             });
+
+            // Bot comments that are status/error messages are not part of the conversation
+            const isStatusComment = (c) =>
+              c.body.includes('<!-- chat-status -->') ||
+              c.body.startsWith('Sorry, ') ||
+              c.body.startsWith('✅ Updated model labels');
+
+            const comments = allComments
+              .filter(c => !(c.user.type === 'Bot' && isStatusComment(c)))
+              .slice(-MAX_COMMENTS);
 
             const messages = [];
 
@@ -118,23 +147,17 @@ jobs:
               content: systemPrompt
             });
 
+            // Include the issue body, not just the title
             messages.push({
               role: 'user',
-              content: context.payload.issue.title
+              content: [issue.title, issue.body].filter(Boolean).join('\n\n')
             });
 
             for (const comment of comments) {
-              if (comment.user.login === 'github-actions[bot]') {
-                messages.push({
-                  role: 'assistant',
-                  content: comment.body
-                });
-              } else {
-                messages.push({
-                  role: 'user',
-                  content: comment.body
-                });
-              }
+              messages.push({
+                role: comment.user.login === 'github-actions[bot]' ? 'assistant' : 'user',
+                content: comment.body
+              });
             }
 
             // Get available models from catalog
@@ -153,16 +176,15 @@ jobs:
 
             // Determine which model to use based on labels
             const defaultModel = 'openai/gpt-4.1-nano';
-            const modelLabel = context.payload.issue.labels.find(label => availableModels.includes(label.name));
+            const modelLabel = issue.labels.find(label => availableModels.includes(label.name));
             const requestedModel = modelLabel ? modelLabel.name : defaultModel;
 
             // Add default model label if no model label is present
             if (!modelLabel) {
               console.log(`Adding default model label: ${defaultModel}`);
               await github.rest.issues.addLabels({
+                ...context.repo,
                 issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
                 labels: [defaultModel]
               });
             }
@@ -181,32 +203,46 @@ jobs:
                   model: requestedModel
                 })
               });
-              
+
               if (!response.ok) {
                 const errorText = await response.text();
-                throw new Error(`API request failed: ${response.status} ${errorText}`);
+                // Keep the details in the (private) run log, not in a public comment
+                console.error(`API request failed: ${response.status} ${errorText}`);
+                throw new Error(`API request failed with status ${response.status}`);
               }
-              
+
               const data = await response.json();
-              const aiResponse = data.choices[0].message.content;
-              
+              const content = data.choices?.[0]?.message?.content;
+              if (!content) {
+                throw new Error('The model returned an empty response');
+              }
+
+              // Neutralise @mentions so model output (or prompt injection) can't ping arbitrary
+              // users, and stay under GitHub's 65,536-character comment limit.
+              const aiResponse = content
+                .replace(/(^|[^\w`])@(?=[\w-])/g, '$1@\u200b')
+                .slice(0, 60000);
+
               await github.rest.issues.createComment({
+                ...context.repo,
                 issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
                 body: aiResponse
               });
             } catch (error) {
               console.error('Error:', error);
               await github.rest.issues.createComment({
+                ...context.repo,
                 issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body: `Sorry, I encountered an error: ${error.message}`
+                body: `Sorry, I encountered an error: ${error.message}\n\n<!-- chat-status -->`
               });
+              // Make the run show as failed instead of silently green
+              core.setFailed(error.message);
             }
 
       - name: Color all labels
-        uses: AnandChowdhary/color-labels-action@master
+        # Only needed when labels were created. Pinned to a commit SHA: this third-party
+        # action runs with issues:write, so it must not follow a mutable branch.
+        if: ${{ github.actor == github.repository_owner && github.event_name == 'issue_comment' && contains(github.event.comment.body, 'update labels') }}
+        uses: AnandChowdhary/color-labels-action@1c406f22182228cc32ab01810c7b989b325499df # master
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
